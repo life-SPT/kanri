@@ -203,12 +203,12 @@ tr.divider td{background:#f5f5f5;font-size:10px;color:#999;padding:3px 6px;text-
     <h3>祝日データ</h3>
     <div class="holiday-update-box">
       <div class="hu-row">
-        <div class="hu-info"><b id="holiday-count-label">読み込み済み</b><br>最終更新：<span id="holiday-updated-at">内蔵データ</span></div>
-        <button class="hu-btn" id="btn-fetch-holidays">🔄 今すぐ更新</button>
+        <div class="hu-info"><b id="holiday-count-label">読み込み済み</b><br>確認日時：<span id="holiday-updated-at">自動計算</span></div>
+        <button class="hu-btn" id="btn-fetch-holidays">🔄 今すぐ確認</button>
       </div>
       <div class="hu-status" id="hu-status"></div>
     </div>
-    <p style="font-size:10px;color:#aaa;margin-bottom:0.3rem;line-height:1.5">内閣府の公式データから自動取得。年に1〜2回更新してください。</p>
+    <p style="font-size:10px;color:#aaa;margin-bottom:0.3rem;line-height:1.5">祝日は自動で計算されるので、毎年の更新は不要です。法律の変更が心配なときだけ「今すぐ確認」で公開データと照合できます。</p>
     <div class="section-divider"></div>
     <h3>作業内容</h3>
     <div class="row-items" id="work-type-list"></div>
@@ -265,46 +265,109 @@ const app = initializeApp(firebaseConfig);
 const db = getDatabase(app);
 
 // ── 祝日 ──────────────────────────────────
-let holidaySet = new Set([
-  "2025-01-01","2025-01-13","2025-02-11","2025-02-23","2025-02-24",
-  "2025-03-20","2025-04-29","2025-05-03","2025-05-04","2025-05-05",
-  "2025-05-06","2025-07-21","2025-08-11","2025-09-15","2025-09-23",
-  "2025-10-13","2025-11-03","2025-11-23","2025-11-24",
-  "2026-01-01","2026-01-12","2026-02-11","2026-02-23","2026-03-20",
-  "2026-04-29","2026-05-03","2026-05-04","2026-05-05","2026-05-06",
-  "2026-07-20","2026-08-11","2026-09-21","2026-09-22","2026-09-23",
-  "2026-10-12","2026-11-03","2026-11-23","2026-12-23",
-]);
-let holidayUpdatedAt="内蔵データ（2025-2026）";
+// ── 祝日（自動計算＋任意で公開データと照合）──────────────
+// 計算ルール: 2020年以降の祝日法に基づく。春分・秋分は1980〜2099年の近似式。
+// ※ 将来の法改正があった場合のみ「今すぐ更新」で公開データを優先して使う。
+function pad2(n){return String(n).padStart(2,'0');}
+function fmtDate(y,m,d){return `${y}-${pad2(m)}-${pad2(d)}`;}
+function nthMonday(y,m,n){ // m: 1-12
+  const first=new Date(y,m-1,1).getDay();
+  const day=1+((8-first)%7)+(n-1)*7;
+  return day;
+}
+function computeHolidayMap(y){
+  const map={};
+  const add=(m,d,name)=>{map[fmtDate(y,m,d)]=name;};
+  add(1,1,"元日");
+  add(1,nthMonday(y,1,2),"成人の日");
+  add(2,11,"建国記念の日");
+  add(2,23,"天皇誕生日");
+  const vernal=Math.floor(20.8431+0.242194*(y-1980))-Math.floor((y-1980)/4);
+  add(3,vernal,"春分の日");
+  add(4,29,"昭和の日");
+  add(5,3,"憲法記念日");
+  add(5,4,"みどりの日");
+  add(5,5,"こどもの日");
+  add(7,nthMonday(y,7,3),"海の日");
+  add(8,11,"山の日");
+  add(9,nthMonday(y,9,3),"敬老の日");
+  const autumn=Math.floor(23.2488+0.242194*(y-1980))-Math.floor((y-1980)/4);
+  add(9,autumn,"秋分の日");
+  add(10,nthMonday(y,10,2),"スポーツの日");
+  add(11,3,"文化の日");
+  add(11,23,"勤労感謝の日");
+  // 国民の休日（前日と翌日がともに祝日の平日）
+  const base=Object.keys(map);
+  for(let m=1;m<=12;m++){
+    const dim=new Date(y,m,0).getDate();
+    for(let d=2;d<dim;d++){
+      const k=fmtDate(y,m,d);
+      if(map[k])continue;
+      const dow=new Date(y,m-1,d).getDay();
+      if(dow===0)continue;
+      if(map[fmtDate(y,m,d-1)]&&map[fmtDate(y,m,d+1)])map[k]="国民の休日";
+    }
+  }
+  // 振替休日（日曜が祝日なら、次の祝日でない日）
+  for(const k of Object.keys(map).sort()){
+    const [yy,mm,dd]=k.split("-").map(Number);
+    if(new Date(yy,mm-1,dd).getDay()!==0)continue;
+    let t=new Date(yy,mm-1,dd+1);
+    while(map[fmtDate(t.getFullYear(),t.getMonth()+1,t.getDate())])t=new Date(t.getFullYear(),t.getMonth(),t.getDate()+1);
+    map[fmtDate(t.getFullYear(),t.getMonth()+1,t.getDate())]="振替休日";
+  }
+  return map;
+}
+const _holidayCache={};
+let fetchedHolidays=null; // {map:{date:name}, years:Set, at:"..."}
+function holidayName(dateStr){
+  const y=+dateStr.slice(0,4);
+  if(fetchedHolidays&&fetchedHolidays.years.has(y))return fetchedHolidays.map[dateStr]||null;
+  if(!_holidayCache[y])_holidayCache[y]=computeHolidayMap(y);
+  return _holidayCache[y][dateStr]||null;
+}
+function isHoliday(dateStr){return !!holidayName(dateStr);}
 
-function todayStr(){const d=new Date();return`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;}
-function isHalfDayOnly(){const d=new Date();return d.getDay()===6||holidaySet.has(todayStr());}
+function todayStr(){const d=new Date();return fmtDate(d.getFullYear(),d.getMonth()+1,d.getDate());}
+function isHalfDayOnly(){const d=new Date();return d.getDay()===6||isHoliday(todayStr());}
+
+function updateHolidayLabels(){
+  const a=document.getElementById("holiday-count-label"),b=document.getElementById("holiday-updated-at");
+  if(!a||!b)return;
+  if(fetchedHolidays){a.textContent=`公開データで確認済み（${Object.keys(fetchedHolidays.map).length}件）`;b.textContent=fetchedHolidays.at;}
+  else{a.textContent="自動計算で判定中（毎年の更新は不要）";b.textContent="自動計算";}
+}
 
 async function fetchHolidays(){
   const btn=document.getElementById("btn-fetch-holidays");
   const statusEl=document.getElementById("hu-status");
-  btn.disabled=true;btn.textContent="取得中...";
-  statusEl.className="hu-status loading";statusEl.textContent="内閣府サーバーに接続中...";
+  btn.disabled=true;btn.textContent="確認中...";
+  statusEl.className="hu-status loading";statusEl.textContent="公開データに接続中...";
   try{
-    const res=await fetch("https://corsproxy.io/?"+encodeURIComponent("https://www8.cao.go.jp/chosei/shukujitsu/syukujitsu.csv"),{signal:AbortSignal.timeout(10000)});
+    const res=await fetch("https://holidays-jp.github.io/api/v1/date.json",{signal:AbortSignal.timeout(10000),cache:"no-store"});
     if(!res.ok)throw new Error(`HTTP ${res.status}`);
-    const text=new TextDecoder("shift-jis").decode(await res.arrayBuffer());
-    const newSet=new Set();let count=0;
-    for(const line of text.split(/\r?\n/).filter(l=>l.trim())){
-      const m=line.split(",")[0].trim().match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
-      if(!m)continue;
-      newSet.add(`${m[1]}-${String(m[2]).padStart(2,'0')}-${String(m[3]).padStart(2,'0')}`);count++;
+    const map=await res.json();
+    const keys=Object.keys(map).filter(k=>/^\d{4}-\d{2}-\d{2}$/.test(k));
+    if(keys.length<10)throw new Error("データが少なすぎます");
+    const years=new Set(keys.map(k=>+k.slice(0,4)));
+    // 今年・来年について、自動計算との違いを確認
+    const ty=new Date().getFullYear();let diff=0;
+    for(const y of [ty,ty+1]){
+      if(!years.has(y))continue;
+      const c=computeHolidayMap(y);
+      diff+=keys.filter(k=>+k.slice(0,4)===y&&!c[k]).length+Object.keys(c).filter(k=>!map[k]).length;
     }
-    if(count<10)throw new Error("データが少なすぎます");
-    holidaySet=newSet;
     const now=new Date();
-    holidayUpdatedAt=`${now.getFullYear()}/${now.getMonth()+1}/${now.getDate()} ${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
-    document.getElementById("holiday-count-label").textContent=`${count}件の祝日を読み込み済み`;
-    document.getElementById("holiday-updated-at").textContent=holidayUpdatedAt;
-    statusEl.className="hu-status ok";statusEl.textContent=`✓ 更新完了！ ${count}件取得しました`;
+    fetchedHolidays={map,years,at:`${now.getFullYear()}/${now.getMonth()+1}/${now.getDate()} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`};
+    updateHolidayLabels();
+    statusEl.className="hu-status ok";
+    statusEl.textContent=diff===0?"✓ 確認完了！自動計算と公開データは一致しています":`✓ 確認完了。自動計算と${diff}件の違いがあったため、公開データを優先して使います`;
     render();
-  }catch(e){statusEl.className="hu-status err";statusEl.textContent=`✗ 取得失敗：${e.message}`;}
-  finally{btn.disabled=false;btn.textContent="🔄 今すぐ更新";}
+  }catch(e){
+    statusEl.className="hu-status err";
+    statusEl.textContent=`✗ 取得できませんでした（${e.message}）。自動計算で判定しているので、そのまま使えます`;
+  }
+  finally{btn.disabled=false;btn.textContent="🔄 今すぐ確認";}
 }
 
 // ── デフォルトデータ ───────────────────────
@@ -396,7 +459,7 @@ function todayLabel(){
   const d=new Date();
   const wd=["日","月","火","水","木","金","土"][d.getDay()];
   let s=`${d.getFullYear()}年${d.getMonth()+1}月${d.getDate()}日（${wd}）`;
-  if(holidaySet.has(todayStr()))s+=" 祝日";return s;
+  {const hn=holidayName(todayStr());if(hn)s+=` 祝日（${hn}）`;}return s;
 }
 
 // 名前横のドット（午前の作業色）
@@ -425,7 +488,7 @@ function wCellHTML(wid,loc,status,period,isStaff){
 function render(){
   const hd=isHalfDayOnly();
   const banner=document.getElementById("holiday-banner");
-  if(hd){banner.style.display="block";banner.textContent=new Date().getDay()===6?"本日は土曜日のため午前のみ開所です":"本日は祝日のため午前のみ開所です";}
+  if(hd){banner.style.display="block";banner.textContent=new Date().getDay()===6?"本日は土曜日のため午前のみ開所です":`本日は祝日（${holidayName(todayStr())||""}）のため午前のみ開所です`;}
   else banner.style.display="none";
   document.getElementById("pm-header").textContent=hd?"午後(閉所)":"午後";
   document.getElementById("pm-header").style.color=hd?"#ccc":"";
@@ -514,8 +577,9 @@ function openEdit(id){
   document.getElementById("f-status").innerHTML=buildStatusOpts(isHalfDayOnly()?USER_STATUS_HALFDAY:USER_STATUS_NORMAL,m.status);
   document.getElementById("f-am-work").innerHTML=buildWorkOpts(m.amWork,workTypes);
   document.getElementById("f-am-loc").innerHTML=buildLocOpts(m.amLoc);
-  document.getElementById("f-pm-work").innerHTML=buildWorkOpts(m.pmWork,workTypes);
-  document.getElementById("f-pm-loc").innerHTML=buildLocOpts(m.pmLoc);
+  const pmFill=(m.status==="attend"&&(!m.pmWork||m.pmWork==="none")&&m.amWork&&m.amWork!=="none");
+  document.getElementById("f-pm-work").innerHTML=buildWorkOpts(pmFill?m.amWork:m.pmWork,workTypes);
+  document.getElementById("f-pm-loc").innerHTML=buildLocOpts(pmFill?m.amLoc:m.pmLoc);
   togglePm();toggleGrass();
   document.getElementById("edit-modal").classList.add("open");
 }
@@ -569,8 +633,9 @@ function openStaffEdit(id){
   document.getElementById("sf-status").innerHTML=buildStatusOpts(isHalfDayOnly()?STAFF_STATUS_HALFDAY:STAFF_STATUS_NORMAL,m.status);
   document.getElementById("sf-am-work").innerHTML=buildWorkOpts(m.amWork,staffWorkTypes);
   document.getElementById("sf-am-loc").innerHTML=buildLocOpts(m.amLoc);
-  document.getElementById("sf-pm-work").innerHTML=buildWorkOpts(m.pmWork,staffWorkTypes);
-  document.getElementById("sf-pm-loc").innerHTML=buildLocOpts(m.pmLoc);
+  const pmFill=(m.status==="attend"&&(!m.pmWork||m.pmWork==="none")&&m.amWork&&m.amWork!=="none");
+  document.getElementById("sf-pm-work").innerHTML=buildWorkOpts(pmFill?m.amWork:m.pmWork,staffWorkTypes);
+  document.getElementById("sf-pm-loc").innerHTML=buildLocOpts(pmFill?m.amLoc:m.pmLoc);
   toggleStaffPm();toggleStaffGrass();
   document.getElementById("staff-edit-modal").classList.add("open");
 }
@@ -654,8 +719,7 @@ function buildInsertPosSelect(){
 }
 
 function renderSettings(){
-  document.getElementById("holiday-count-label").textContent=`${holidaySet.size}件の祝日を読み込み済み`;
-  document.getElementById("holiday-updated-at").textContent=holidayUpdatedAt;
+  updateHolidayLabels();
 
   document.getElementById("work-type-list").innerHTML=workTypes.filter(w=>w.id!=="none").map((w,i)=>
     `<div class="row-item">
